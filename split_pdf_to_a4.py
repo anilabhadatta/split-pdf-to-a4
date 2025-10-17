@@ -58,7 +58,7 @@ def pdf_to_images_fitz(pdf_path: str, dpi: int = DEFAULT_DPI) -> List[Image.Imag
 	imgs: List[Image.Image] = []
 	mat = fitz.Matrix(dpi / 72, dpi / 72)  # scale from 72 DPI to target
 	start_page = 1
-	end_page = 6
+	end_page = None
 	start_idx = 0 if start_page is None else max(0, start_page - 1)
 	end_idx = doc.page_count - 1 if end_page is None else min(doc.page_count - 1, end_page - 1)
 
@@ -95,82 +95,122 @@ def pdf_to_images_pdf2image(pdf_path: str, dpi: int = DEFAULT_DPI) -> List[Image
 
 
 def is_row_white(img_arr: np.ndarray, y: int, height: int = 1, tol: int = 250) -> bool:
-	"""Check whether a horizontal strip of `height` rows at vertical position y is all white.
+    """Check whether a horizontal strip of `height` rows at vertical position y is all white.
 
-	img_arr: HxWx3 uint8
-	tol: pixel intensity threshold (0-255) below which we consider non-white
-	Returns True if all pixels in the strip are >= tol in all channels (i.e., white-ish).
-	"""
-	H = img_arr.shape[0]
-	y0 = max(0, y)
-	y1 = min(H, y + height)
-	strip = img_arr[y0:y1]
-	# If there are no pixels, treat as white
-	if strip.size == 0:
-		return True
-	# Check minimum across RGB; if min >= tol then white
-	return strip.min() >= tol
+    img_arr: HxWx3 uint8
+    tol: pixel intensity threshold (0-255) below which we consider non-white
+    Returns True if all pixels in the strip are >= tol in all channels (i.e., white-ish).
+    """
+    H = img_arr.shape[0]
+    y0 = max(0, y)
+    y1 = min(H, y + height)
+    strip = img_arr[y0:y1]
+    # If there are no pixels, treat as white
+    if strip.size == 0:
+        return True
+    # Check minimum across RGB; if min >= tol then white
+    return strip.min() >= tol
 
 
 def split_image_to_a4_slices(img: Image.Image, dpi: int = DEFAULT_DPI, white_band_len: int = 30, min_gap: int = 50) -> List[Image.Image]:
-	"""Split a (possibly tall) image into A4-sized vertical slices.
+    """Split a (possibly tall) image into A4-sized vertical slices.
 
-	This function will try to avoid cutting through content by checking for white horizontal strips
-	near the cut line. If it finds non-white content at the exact boundary, it will search up and down
-	up to half an A4 height for a white strip and place the cut there. If none found, it will cut
-	at the exact boundary.
+    This function will try to avoid cutting through content by checking for background horizontal strips
+    near the cut line. It treats rows that are uniformly (within tolerance) either pure white (#ffffff)
+    or dark page background (#1b1b1d) as safe to cut through.
+    """
+    # Work with a numpy array for slicing, then convert back to PIL Images.
+    np_img = np.array(img)
+    a4_w, a4_h = a4_pixels(dpi)
+    h = np_img.shape[0]
 
-	Returns a list of PIL.Image objects (RGB).
-	"""
-	# Work with a numpy array for slicing, then convert back to PIL Images.
-	np_img = np.array(img)
-	a4_w, a4_h = a4_pixels(dpi)
-	# create binary mask of non-white content
-	gray = cv2.cvtColor(np_img, cv2.COLOR_RGB2GRAY)
-	bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, 10)
-	bw = 255 - bw  # now non-white content is white (255)
-	h = bw.shape[0]
+    # Detect background rows: rows where every pixel is close to either #ffffff or #1b1b1d.
+    # This lets us avoid cutting through content on pages with light or dark backgrounds.
+    bg_tol = 10  # tolerance per channel
+    bg_light = np.array([255, 255, 255], dtype=np.int16)
+    bg_dark = np.array([0x1b, 0x1b, 0x1d], dtype=np.int16)  # (27,27,29)
 
-	split_points = []
-	last_split = 0
-	while last_split + a4_h < h:
-		window = bw[last_split:last_split + a4_h, :]
-		row_means = np.mean(window, axis=1)
-		# rows that are mostly empty (dark in bw since content==255)
-		white_rows = np.where(row_means < 10)[0]
+    arr = np_img.astype(np.int16)
+    match_light = np.all(np.abs(arr - bg_light) <= bg_tol, axis=2)  # H x W bool
+    match_dark = np.all(np.abs(arr - bg_dark) <= bg_tol, axis=2)    # H x W bool
+    bg_mask_per_pixel = np.logical_or(match_light, match_dark)      # H x W
+    bg_row_mask = np.all(bg_mask_per_pixel, axis=1)                 # H bool; True if entire row is background
 
-		best_band_end = None
-		# find a continuous band of white_band_len rows
-		for i in range(len(white_rows) - white_band_len + 1):
-			if np.all(np.diff(white_rows[i:i + white_band_len]) == 1):
-				band_end = white_rows[i + white_band_len - 1]
-				# prefer the lowest (closest to bottom of window) band found
-				if best_band_end is None or band_end > best_band_end:
-					best_band_end = band_end
+    split_points = []
+    last_split = 0
 
-		if best_band_end is not None and best_band_end > a4_h // 2:
-			split = last_split + best_band_end
-		else:
-			# fallback: cut at exact A4 height
-			split = last_split + a4_h
+    while last_split + a4_h < h:
+        # window rows relative to image
+        window_start = last_split
+        window_end = last_split + a4_h
+        window_bg_rows = bg_row_mask[window_start:window_end]  # length a4_h
 
-		split_points.append(split)
-		last_split = split
+        # find indices (within window) of rows that are entirely background
+        bg_indices = np.where(window_bg_rows)[0]
 
-	# build PIL image slices from numpy slices
-	slices: List[Image.Image] = []
-	last = 0
-	for split in split_points:
-		part = np_img[last:split, :, :]
-		slices.append(Image.fromarray(part))
-		last = split
-	# tail
-	if last < np_img.shape[0]:
-		part = np_img[last:, :, :]
-		slices.append(Image.fromarray(part))
+        best_band_end = None
+        # find a continuous band of white_band_len rows within window_bg_rows
+        if bg_indices.size:
+            # find runs of consecutive indices
+            diff = np.diff(bg_indices)
+            # boundaries of runs
+            run_starts = np.insert(bg_indices[0], 0, bg_indices[0])  # placeholder; will fix below
+            # compute runs properly
+            runs = []
+            start = bg_indices[0]
+            prev = start
+            for idx in bg_indices[1:]:
+                if idx == prev + 1:
+                    prev = idx
+                    continue
+                else:
+                    runs.append((start, prev))
+                    start = idx
+                    prev = idx
+            runs.append((start, prev))
+            # find any run that has length >= white_band_len; prefer the lowest (largest end)
+            for s, e in runs:
+                run_len = e - s + 1
+                if run_len >= white_band_len:
+                    # choose the end of this run as candidate (relative to window)
+                    if best_band_end is None or e > best_band_end:
+                        best_band_end = e
 
-	logger.debug("split_image_to_a4_slices -> created %d slices (a4_h=%d, img_h=%d)", len(slices), a4_h, h)
-	return slices
+        if best_band_end is not None and best_band_end > a4_h // 2:
+            # convert window-relative index to image coordinate
+            split = window_start + best_band_end
+        else:
+            # fallback: cut at exact A4 height
+            split = last_split + a4_h
+
+        # Ensure we always move forward
+        if split <= last_split:
+            split = last_split + a4_h
+
+        # guard: don't create tiny remaining slice; if remaining height < 0.5*A4, append to previous
+        if split + (a4_h // 2) >= h:
+            # make last slice end at image bottom and finish
+            split_points.append(h)
+            last_split = h
+            break
+
+        split_points.append(split)
+        last_split = split
+
+    # build PIL image slices from numpy slices
+    slices: List[Image.Image] = []
+    last = 0
+    for split in split_points:
+        part = np_img[last:split, :, :]
+        slices.append(Image.fromarray(part))
+        last = split
+    # tail
+    if last < np_img.shape[0]:
+        part = np_img[last:, :, :]
+        slices.append(Image.fromarray(part))
+
+    logger.debug("split_image_to_a4_slices -> created %d slices (a4_h=%d, img_h=%d)", len(slices), a4_h, h)
+    return slices
 	
 
 
