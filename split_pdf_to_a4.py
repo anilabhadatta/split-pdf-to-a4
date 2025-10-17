@@ -309,6 +309,31 @@ def process_pdf(pdf_path: str, output_root: str = "output", dpi: int = DEFAULT_D
 			logger.removeHandler(file_handler)
 
 
+def create_pdf_from_images(pdf_path: str, output_root: str = "output"):
+    """Create a combined PDF from existing PNG images in the output directory.
+    """
+    logger.info("create_pdf_from_images called")
+    pdf_name = os.path.splitext(os.path.basename(pdf_path))[0]
+    out_dir = os.path.join(output_root, f"{pdf_name}_a4_slices")
+    combined_path = os.path.join(out_dir, f"{pdf_name}_combined.pdf")
+    logger.info("Looking for images in: %s", out_dir)
+
+    # Validate directory exists
+    if not os.path.isdir(out_dir):
+        logger.error("Output directory not found: %s", out_dir)
+        raise FileNotFoundError(f"Output directory not found: {out_dir}")
+
+    # Collect PNG files (full paths), sorted so order is deterministic
+    basenames = sorted([p for p in os.listdir(out_dir) if p.lower().endswith(".png")])
+    if not basenames:
+        logger.error("No PNG images found in: %s", out_dir)
+        raise FileNotFoundError(f"No PNG images found in: {out_dir}")
+
+    saved_paths = [os.path.join(out_dir, p) for p in basenames]
+
+    images_to_pdf_from_paths(saved_paths, combined_path)
+    logger.info("Finished processing. Combined PDF: %s", combined_path)
+
 
 if __name__ == "__main__":
 	import argparse
@@ -319,13 +344,18 @@ if __name__ == "__main__":
 	parser.add_argument("--backend", choices=["fitz", "pdf2image"], default=("fitz" if fitz else "pdf2image"),
 						help="Backend to render PDF pages")
 	parser.add_argument("--out", default="output", help="Output root directory")
+	parser.add_argument("--combine_only", action="store_true", help="Only create combined PDF from existing images")
 	args = parser.parse_args()
 
 	# set console verbosity from environment or args (simple)
 	if args.dpi:
 		logger.info("Invoked with DPI=%d, backend=%s", args.dpi, args.backend)
-
+	if args.combine_only:
+		create_pdf_from_images(args.pdf, output_root=args.out)
+		logger.info("Created combined PDF from existing images.")
+		exit(0)
 	combined = process_pdf(args.pdf, output_root=args.out, dpi=args.dpi, backend=args.backend)
+
 	print(f"Created: {combined}")
 
 
